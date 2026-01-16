@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>簡易 Line 貼圖切割去背工具 (仿寫)</title>
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="icon.png">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#00B900">
+<body>
+
+    <h1>Line 貼圖自動化助手 (仿寫版)</h1>
+    <p>上傳一張包含 4x3 網格的大圖 (例如 AI 生成圖)，將自動切割並去背。</p>
+
+    <div class="controls">
+        <label>
+            1. 選擇圖片：
+            <input type="file" id="uploadInput" accept="image/*">
+        </label>
+        
+        <label>
+            2. 去背設定 (目標顏色)：
+            <input type="color" id="targetColor" value="#00FF00"> 
+            容許值(Tolerance): <input type="number" id="tolerance" value="100" min="0" max="255">
+        </label>
+
+        <button id="processBtn" disabled>開始處理並下載 ZIP</button>
+        <span id="status" style="margin-left: 10px; color: #666;"></span>
+    </div>
+
+    <div id="previewContainer" class="grid-preview">
+        </div>
+
+    <script>
+        const uploadInput = document.getElementById('uploadInput');
+        const processBtn = document.getElementById('processBtn');
+        const previewContainer = document.getElementById('previewContainer');
+        const targetColorInput = document.getElementById('targetColor');
+        const toleranceInput = document.getElementById('tolerance');
+        const statusSpan = document.getElementById('status');
+
+        let originalImage = null;
+
+        // 1. 監聽圖片上傳
+        uploadInput.addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(event) {
+                originalImage = new Image();
+                originalImage.onload = function() {
+                    statusSpan.textContent = `圖片載入成功: ${originalImage.width}x${originalImage.height}`;
+                    processBtn.disabled = false;
+                    generatePreview(); // 顯示原始切割預覽
+                };
+                originalImage.src = event.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
+
+        // 2. 處理與下載按鈕
+        processBtn.addEventListener('click', async function() {
+            if (!originalImage) return;
+            statusSpan.textContent = "處理中...";
+            
+            const zip = new JSZip();
+            const cols = 4;
+            const rows = 3;
+            const cellWidth = originalImage.width / cols;
+            const cellHeight = originalImage.height / rows;
+
+            // 用於去背的設定
+            const targetHex = targetColorInput.value;
+            const targetRGB = hexToRgb(targetHex);
+            const tolerance = parseInt(toleranceInput.value);
+
+            // 遍歷 3列 4行
+            let count = 1;
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    // 建立一個臨時 Canvas 來處理單張貼圖
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 370;  // Line 貼圖建議尺寸 (可自訂或依照原比例)
+                    canvas.height = 320; 
+                    const ctx = canvas.getContext('2d');
+
+                    // A. 切割：從大圖剪下對應區域，並縮放到 370x320
+                    ctx.drawImage(
+                        originalImage, 
+                        c * cellWidth, r * cellHeight, cellWidth, cellHeight, // 來源座標與尺寸
+                        0, 0, canvas.width, canvas.height // 目標座標與尺寸
+                    );
+
+                    // B. 去背：處理像素
+                    removeBackground(ctx, canvas.width, canvas.height, targetRGB, tolerance);
+
+                    // C. 加入 ZIP
+                    // 將 Canvas 轉為 Blob
+                    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+                    const fileName = `${String(count).padStart(2, '0')}.png`;
+                    zip.file(fileName, blob);
+                    
+                    count++;
+                }
+            }
+
+            // 下載 ZIP
+            zip.generateAsync({type:"blob"}).then(function(content) {
+                saveAs(content, "line_stickers.zip");
+                statusSpan.textContent = "下載完成！";
+            });
+        });
+
+        // 輔助函式：產生預覽 (不下載，僅顯示在畫面上)
+        function generatePreview() {
+            previewContainer.innerHTML = '';
+            const cols = 4;
+            const rows = 3;
+            const cellWidth = originalImage.width / cols;
+            const cellHeight = originalImage.height / rows;
+
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    const div = document.createElement('div');
+                    div.className = 'sticker-item';
+                    const canvas = document.createElement('canvas');
+                    canvas.width = cellWidth;
+                    canvas.height = cellHeight;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(originalImage, c * cellWidth, r * cellHeight, cellWidth, cellHeight, 0, 0, cellWidth, cellHeight);
+                    div.appendChild(canvas);
+                    previewContainer.appendChild(div);
+                }
+            }
+        }
+
+      // 核心演算法：升級版去背 (含邊緣柔化與去綠邊)
+        function removeBackground(ctx, width, height, targetRGB, tolerance) {
+            const imageData = ctx.getImageData(0, 0, width, height);
+            const data = imageData.data;
+            
+            // 轉換容許值範圍，讓操作更直覺 (建議使用者設 80~120 左右)
+            // 這裡加入一個 "ramp" (緩衝區) 來製造柔邊效果
+            const ramp = 20; 
+
+            for (let i = 0; i < data.length; i += 4) {
+                const r = data[i];
+                const g = data[i + 1];
+                const b = data[i + 2];
+                const a = data[i + 3];
+
+                if (a === 0) continue; // 已經透明的跳過
+
+                // --- 步驟 1: 計算該像素與目標綠色的距離 ---
+                // 使用加權距離公式 (人眼對綠色最敏感，給予較高權重)
+                const dist = Math.sqrt(
+                    (r - targetRGB.r) * (r - targetRGB.r) * 0.3 + 
+                    (g - targetRGB.g) * (g - targetRGB.g) * 0.59 + 
+                    (b - targetRGB.b) * (b - targetRGB.b) * 0.11
+                );
+
+                // --- 步驟 2: 處理透明度 (Alpha) ---
+                let alpha = 255;
+                
+                if (dist < tolerance) {
+                    // 距離小於容許值 -> 視為背景 -> 完全透明
+                    alpha = 0;
+                } else if (dist < tolerance + ramp) {
+                    // 距離在 "邊緣緩衝區" -> 視為邊緣 -> 半透明 (柔化效果)
+                    // 越接近容許值越透明
+                    alpha = (dist - tolerance) / ramp * 255;
+                }
+
+                // --- 步驟 3: 去除綠邊 (Despill) ---
+                // 這是消除綠色線條的關鍵！
+                // 如果像素保留下來了 (alpha > 0)，但它仍然偏綠，我們要強制把綠色「壓」下去
+                if (alpha > 0) {
+                    // 簡單的去綠算法：如果 綠色 比 紅/藍 還要強，就把綠色降低
+                    // 這裡取 紅與藍的最大值，作為綠色的天花板
+                    const maxRB = Math.max(r, b);
+                    if (g > maxRB) {
+                        // 將綠色數值替換為紅藍的混合，這樣綠色邊緣就會變成灰/深色邊緣，融入主體
+                        data[i + 1] = (maxRB + g) / 2; 
+                        
+                        // 進階修正：稍微降低一點該邊緣像素的亮度，讓它看起來像陰影而不是發光
+                        data[i]     = r * 0.95; 
+                        data[i + 2] = b * 0.95;
+                    }
+                }
+
+                data[i + 3] = alpha;
+            }
+            ctx.putImageData(imageData, 0, 0);
+        }
+    </script>
+</body>
+</html>
